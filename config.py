@@ -1,3 +1,4 @@
+import hashlib
 import os
 from dotenv import load_dotenv
 
@@ -15,4 +16,16 @@ except ValueError:
 DATABASE_URL: str = os.getenv(
     "DATABASE_URL",
     "postgresql://postgres:postgres@localhost:5432/studyfind"
+)
+
+# Optional webhook configuration (auto-detected on Render via RENDER_EXTERNAL_URL)
+WEBHOOK_URL: str = (
+    os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or ""
+).strip().rstrip("/")
+WEBHOOK_PATH: str = os.getenv("WEBHOOK_PATH", "webhook").strip("/") or "webhook"
+_raw_secret = os.getenv("WEBHOOK_SECRET", "").strip()
+WEBHOOK_SECRET: str = (
+    _raw_secret
+    if _raw_secret
+    else (hashlib.sha256(f"studyfind:{BOT_TOKEN}".encode("utf-8")).hexdigest()[:32] if BOT_TOKEN else "")
 )

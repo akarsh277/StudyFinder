@@ -1,14 +1,15 @@
 import os
 import sys
+import time
 import logging
 import threading
+import traceback
 
 # Add project root to sys.path
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from http.server import HTTPServer, BaseHTTPRequestHandler
 from telegram import Update, BotCommand, BotCommandScopeChat, BotCommandScopeDefault, BotCommandScopeAllPrivateChats
 from telegram.request import HTTPXRequest
 from telegram.ext import (
@@ -22,8 +23,9 @@ from telegram.ext import (
 )
 from datetime import time as dtime
 from zoneinfo import ZoneInfo
-from config import BOT_TOKEN, CHIEF_TELEGRAM_ID
+from config import BOT_TOKEN, CHIEF_TELEGRAM_ID, WEBHOOK_URL, WEBHOOK_PATH, WEBHOOK_SECRET
 from init_db import init_db
+from bot.web_server import start_health_server, run_webhook_application
 from bot.handlers.start import start_handler
 from bot.handlers.access import (
     access_start_callback,
@@ -105,31 +107,13 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-class HealthCheckHandler(BaseHTTPRequestHandler):
-    """HTTP Health check handler allowing deployment as a Free Web Service on Render/Koyeb."""
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-type", "text/plain")
-        self.end_headers()
-        self.wfile.write(b"StudyFind Bot is running live!")
-
-    def log_message(self, format, *args):
-        pass  # Suppress HTTP access logging
-
-
-def start_health_server():
-    """Start background HTTP health check server for cloud Web Service platforms."""
-    try:
-        port = int(os.getenv("PORT", "10000"))
-        server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
-        logger.info(f"Health check HTTP server listening on port {port}")
-        server.serve_forever()
-    except Exception as e:
-        logger.warning(f"Health check server error: {e}")
+_LAST_ERROR_ALERT_TS = 0.0
+_ERROR_ALERT_COOLDOWN_SECONDS = 60.0
 
 
 async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Log errors caused by updates and send user-friendly message if possible."""
+    """Log errors caused by updates, alert Chief (rate-limited), and reply to user."""
+    global _LAST_ERROR_ALERT_TS
     logger.error("Exception while handling an update:", exc_info=context.error)
 
     if isinstance(update, Update) and update.effective_message:
@@ -139,6 +123,22 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
             )
         except Exception:
             pass
+
+    now = time.monotonic()
+    if CHIEF_TELEGRAM_ID and context.error and (now - _LAST_ERROR_ALERT_TS) >= _ERROR_ALERT_COOLDOWN_SECONDS:
+        _LAST_ERROR_ALERT_TS = now
+        try:
+            tb_text = "".join(
+                traceback.format_exception(type(context.error), context.error, context.error.__traceback__)
+            )
+            if len(tb_text) > 3200:
+                tb_text = "...(truncated)\n" + tb_text[-3200:]
+            await context.bot.send_message(
+                chat_id=CHIEF_TELEGRAM_ID,
+                text=f"🚨 StudyFind Bot Error Alert\n\n{tb_text}",
+            )
+        except Exception as alert_err:
+            logger.warning(f"Failed to send error alert to Chief: {alert_err}")
 
 
 async def setup_bot_commands(application) -> None:
@@ -176,13 +176,10 @@ async def setup_bot_commands(application) -> None:
 
 
 def main() -> None:
-    """Initialize database and start the Telegram bot using polling."""
+    """Initialize database and start the Telegram bot in webhook or polling mode."""
     if not BOT_TOKEN or BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN":
         logger.error("❌ CRITICAL: BOT_TOKEN is missing or invalid! Please add BOT_TOKEN in Render Environment Variables.")
         sys.exit(1)
-
-    # Start background health check HTTP server for Render/Koyeb Free Web Service
-    threading.Thread(target=start_health_server, daemon=True).start()
 
     # Ensure database tables and initial seed data exist
     init_db()
@@ -195,14 +192,17 @@ def main() -> None:
         pool_timeout=30.0,
     )
 
-    application = (
+    builder = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
         .request(request)
         .get_updates_request(request)
         .post_init(setup_bot_commands)
-        .build()
     )
+    if WEBHOOK_URL:
+        builder = builder.updater(None)
+
+    application = builder.build()
 
     # Upload ConversationHandler
     upload_conv_handler = ConversationHandler(
@@ -395,8 +395,20 @@ def main() -> None:
     # Register error handler
     application.add_error_handler(global_error_handler)
 
-    logger.info("StudyFind Bot (@HighlessbestBot) is starting via polling...")
-    application.run_polling(drop_pending_updates=True)
+    if WEBHOOK_URL:
+        port = int(os.getenv("PORT", "10000"))
+        logger.info("StudyFind Bot (@HighlessbestBot) is starting via webhook...")
+        run_webhook_application(
+            application=application,
+            port=port,
+            webhook_url=WEBHOOK_URL,
+            webhook_path=WEBHOOK_PATH,
+            secret_token=WEBHOOK_SECRET,
+        )
+    else:
+        threading.Thread(target=start_health_server, daemon=True).start()
+        logger.info("StudyFind Bot (@HighlessbestBot) is starting via polling...")
+        application.run_polling(drop_pending_updates=False)
 
 
 if __name__ == "__main__":
