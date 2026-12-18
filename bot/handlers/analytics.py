@@ -1,5 +1,5 @@
 import logging
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from config import CHIEF_TELEGRAM_ID
 from database.connection import get_db
@@ -24,6 +24,10 @@ async def analytics_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if update.callback_query:
         await update.callback_query.answer()
 
+    admin_back_markup = InlineKeyboardMarkup([
+        [InlineKeyboardButton("⏪ Admin Panel", callback_data="admin_panel")]
+    ])
+
     try:
         with get_db() as db:
             data = get_analytics_data(db)
@@ -32,7 +36,10 @@ async def analytics_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         if update.message:
             await update.message.reply_text("⚠️ Unable to load analytics right now. Please try again.")
         elif update.callback_query:
-            await update.callback_query.edit_message_text("⚠️ Unable to load analytics right now. Please try again.")
+            await update.callback_query.edit_message_text(
+                "⚠️ Unable to load analytics right now. Please try again.",
+                reply_markup=admin_back_markup,
+            )
         return
 
     # Format TOP SUBJECTS
@@ -74,4 +81,4 @@ async def analytics_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if update.message:
         await update.message.reply_text(text=message)
     elif update.callback_query:
-        await update.callback_query.edit_message_text(text=message)
+        await update.callback_query.edit_message_text(text=message, reply_markup=admin_back_markup)

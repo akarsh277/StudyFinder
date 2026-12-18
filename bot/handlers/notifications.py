@@ -3,7 +3,7 @@ from collections import defaultdict
 from datetime import datetime, date, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
-from telegram import Update
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
 from config import CHIEF_TELEGRAM_ID
 from database.connection import get_db
@@ -103,22 +103,46 @@ async def send_daily_digest_job(context: ContextTypes.DEFAULT_TYPE) -> int:
         return 0
 
 
+async def _reply_or_edit(update: Update, text: str, reply_markup: Optional[InlineKeyboardMarkup] = None) -> None:
+    """Send a reply to a command message or edit the message for a callback query."""
+    if update.message:
+        await update.message.reply_text(text=text, reply_markup=reply_markup)
+    elif update.callback_query:
+        await update.callback_query.edit_message_text(text=text, reply_markup=reply_markup)
+
+
 async def daily_digest_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Allow Chief to preview today's digest or broadcast it immediately with /daily_digest."""
     user = update.effective_user
     if not user or CHIEF_TELEGRAM_ID == 0 or user.id != CHIEF_TELEGRAM_ID:
-        if update.message:
+        if update.callback_query:
+            await update.callback_query.answer("⛔ Unauthorized: Only the Chief can manage daily notifications.", show_alert=True)
+        elif update.message:
             await update.message.reply_text("⛔ Unauthorized: Only the Chief can manage daily notifications.")
         return
 
+    if update.callback_query:
+        await update.callback_query.answer()
+
     args = context.args or []
-    broadcast = "send" in args or "broadcast" in args
+    is_send_button = bool(update.callback_query and update.callback_query.data == "admin_btn_digest_send")
+    broadcast = is_send_button or ("send" in args) or ("broadcast" in args)
+
+    admin_back_markup = (
+        InlineKeyboardMarkup([[InlineKeyboardButton("⏪ Admin Panel", callback_data="admin_panel")]])
+        if update.callback_query
+        else None
+    )
 
     try:
         with get_db() as db:
             digest_text = build_daily_digest_message(db)
             if not digest_text:
-                await update.message.reply_text("ℹ️ No new resources were uploaded today.")
+                await _reply_or_edit(
+                    update,
+                    "ℹ️ No new resources were uploaded today.",
+                    reply_markup=admin_back_markup,
+                )
                 return
 
             if broadcast:
@@ -131,16 +155,29 @@ async def daily_digest_command_handler(update: Update, context: ContextTypes.DEF
                         sent_count += 1
                     except Exception as e:
                         logger.debug(f"Could not send digest to {uid}: {e}")
-                await update.message.reply_text(
+                msg_text = (
                     f"✅ Daily digest broadcasted to {sent_count}/{len(user_ids)} users!\n\n"
                     f"Preview:\n\n{digest_text}"
                 )
+                if len(msg_text) > 4000:
+                    msg_text = msg_text[:3980] + "\n...(truncated)"
+                await _reply_or_edit(update, msg_text, reply_markup=admin_back_markup)
             else:
-                await update.message.reply_text(
+                preview_markup = (
+                    InlineKeyboardMarkup([
+                        [InlineKeyboardButton("📢 Broadcast Digest Now", callback_data="admin_btn_digest_send")],
+                        [InlineKeyboardButton("⏪ Admin Panel", callback_data="admin_panel")],
+                    ])
+                    if update.callback_query
+                    else None
+                )
+                msg_text = (
                     f"📋 Today's Daily Digest Preview:\n\n{digest_text}\n\n"
                     f"To broadcast now to all students, send:\n/daily_digest send"
                 )
+                if len(msg_text) > 4000:
+                    msg_text = msg_text[:3980] + "\n...(truncated)"
+                await _reply_or_edit(update, msg_text, reply_markup=preview_markup)
     except Exception as e:
         logger.error(f"Error in daily_digest_command_handler: {e}")
-        if update.message:
-            await update.message.reply_text(f"⚠️ Error preparing daily digest: {e}")
+        await _reply_or_edit(update, f"⚠️ Error preparing daily digest: {e}", reply_markup=admin_back_markup)

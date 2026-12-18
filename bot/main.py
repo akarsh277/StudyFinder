@@ -57,6 +57,8 @@ from bot.handlers.admin import (
     delete_semester_callback,
     delete_subject_callback,
     delete_type_callback,
+    delete_manage_callback,
+    delete_restore_view_callback,
     confirm_delete_callback,
     execute_delete_callback,
     rename_start_callback,
@@ -264,6 +266,8 @@ def main() -> None:
         },
         fallbacks=[
             CallbackQueryHandler(cancel_rename_callback, pattern="^cancel_rename$"),
+            CallbackQueryHandler(admin_panel_command_handler, pattern="^admin_panel$"),
+            CommandHandler(["admin", "manage"], admin_panel_command_handler),
             CommandHandler("start", start_handler),
         ],
         allow_reentry=True,
@@ -284,6 +288,8 @@ def main() -> None:
         },
         fallbacks=[
             CallbackQueryHandler(cancel_add_branch_handler, pattern="^cancel_add_branch$"),
+            CallbackQueryHandler(admin_panel_command_handler, pattern="^admin_panel$"),
+            CommandHandler(["admin", "manage"], admin_panel_command_handler),
             CommandHandler("start", start_handler),
         ],
         allow_reentry=True,
@@ -307,6 +313,8 @@ def main() -> None:
         },
         fallbacks=[
             CallbackQueryHandler(cancel_add_sem_handler, pattern="^cancel_add_sem$"),
+            CallbackQueryHandler(admin_panel_command_handler, pattern="^admin_panel$"),
+            CommandHandler(["admin", "manage"], admin_panel_command_handler),
             CommandHandler("start", start_handler),
         ],
         allow_reentry=True,
@@ -333,6 +341,8 @@ def main() -> None:
         },
         fallbacks=[
             CallbackQueryHandler(cancel_add_subj_handler, pattern="^cancel_add_subj$"),
+            CallbackQueryHandler(admin_panel_command_handler, pattern="^admin_panel$"),
+            CommandHandler(["admin", "manage"], admin_panel_command_handler),
             CommandHandler("start", start_handler),
         ],
         allow_reentry=True,
@@ -361,12 +371,14 @@ def main() -> None:
 
     # Admin Chief Control Center & Commands
     application.add_handler(CommandHandler(["admin", "manage"], admin_panel_command_handler))
+    application.add_handler(CallbackQueryHandler(admin_panel_command_handler, pattern="^admin_panel$"))
     application.add_handler(CommandHandler(["stats", "analytics"], analytics_handler))
     application.add_handler(CommandHandler("branches", list_branches_command_handler))
     application.add_handler(CommandHandler("subjects", list_subjects_command_handler))
     application.add_handler(CallbackQueryHandler(list_subjects_command_handler, pattern="^admin_btn_viewsubj$"))
     application.add_handler(CallbackQueryHandler(analytics_handler, pattern="^admin_btn_stats$"))
     application.add_handler(CallbackQueryHandler(daily_digest_command_handler, pattern="^admin_btn_digest$"))
+    application.add_handler(CallbackQueryHandler(daily_digest_command_handler, pattern="^admin_btn_digest_send$"))
     application.add_handler(CommandHandler(["daily_digest", "digest", "daily_notification"], daily_digest_command_handler))
     application.add_handler(CommandHandler("delete", delete_command_handler))
     application.add_handler(CallbackQueryHandler(delete_command_handler, pattern="^delete_main$"))
@@ -376,6 +388,8 @@ def main() -> None:
     application.add_handler(CallbackQueryHandler(delete_semester_callback, pattern="^delete_sem_"))
     application.add_handler(CallbackQueryHandler(delete_subject_callback, pattern="^delete_subj_"))
     application.add_handler(CallbackQueryHandler(delete_type_callback, pattern="^delete_type_"))
+    application.add_handler(CallbackQueryHandler(delete_manage_callback, pattern="^delete_manage_"))
+    application.add_handler(CallbackQueryHandler(delete_restore_view_callback, pattern="^delete_restore_view$"))
     application.add_handler(CallbackQueryHandler(confirm_delete_callback, pattern="^confirm_del_"))
     application.add_handler(CallbackQueryHandler(execute_delete_callback, pattern="^do_delete_"))
 

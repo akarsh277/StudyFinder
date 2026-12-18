@@ -1,3 +1,4 @@
+import html
 import logging
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes, ConversationHandler
@@ -35,11 +36,47 @@ from bot.keyboards.menus import (
     get_subjects_keyboard,
     get_resource_types_keyboard,
     get_resources_download_keyboard,
+    get_resources_manage_keyboard,
     get_confirm_delete_keyboard,
     get_unavailable_keyboard,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_chief(user) -> bool:
+    """Return True if the Telegram user is the configured Chief admin."""
+    return bool(user and CHIEF_TELEGRAM_ID != 0 and user.id == CHIEF_TELEGRAM_ID)
+
+
+async def _reject_unauthorized(update: Update, text: str = "⛔ Unauthorized: Chief only.") -> None:
+    """Reply or show alert for unauthorized access attempts on message or callback updates."""
+    if update.callback_query:
+        await update.callback_query.answer(text, show_alert=True)
+    elif update.message:
+        await update.message.reply_text(text)
+
+
+async def _reply_or_edit(
+    update: Update,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+    parse_mode: str | None = None,
+) -> None:
+    """Reply to a command message or answer and edit the message for a callback query."""
+    if update.callback_query:
+        await update.callback_query.answer()
+        await update.callback_query.edit_message_text(
+            text=text,
+            reply_markup=reply_markup,
+            parse_mode=parse_mode,
+        )
+    elif update.message:
+        await update.message.reply_text(
+            text=text,
+            reply_markup=reply_markup,
+            parse_mode=parse_mode,
+        )
 
 
 async def approve_resource_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -168,13 +205,12 @@ async def reject_resource_callback(update: Update, context: ContextTypes.DEFAULT
 
 
 async def delete_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /delete command - prompt Chief to choose branch then semester to delete resources."""
+    """Handle /delete command or admin button - prompt Chief to choose branch."""
     user = update.effective_user
 
-    if not user or CHIEF_TELEGRAM_ID == 0 or user.id != CHIEF_TELEGRAM_ID:
+    if not _is_chief(user):
         logger.warning(f"Unauthorized access attempt to /delete by user ID {user.id if user else 'Unknown'}")
-        if update.message:
-            await update.message.reply_text("⛔ You are not authorized to manage or delete resources.")
+        await _reject_unauthorized(update, "⛔ You are not authorized to manage or delete resources.")
         return
 
     try:
@@ -185,13 +221,9 @@ async def delete_command_handler(update: Update, context: ContextTypes.DEFAULT_T
         branches = []
 
     text_msg = "🏛️ Select Branch to manage/delete resources:"
-    reply_markup = get_branches_keyboard(branches, prefix="delete_branch", back_callback="back_to_main")
-
-    if update.message:
-        await update.message.reply_text(text=text_msg, reply_markup=reply_markup)
-    elif update.callback_query:
-        await update.callback_query.answer()
-        await update.callback_query.edit_message_text(text=text_msg, reply_markup=reply_markup)
+    back_cb = "admin_panel" if update.callback_query else "back_to_main"
+    reply_markup = get_branches_keyboard(branches, prefix="delete_branch", back_callback=back_cb)
+    await _reply_or_edit(update, text_msg, reply_markup=reply_markup)
 
 
 async def delete_branch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -255,7 +287,8 @@ async def delete_semester_callback(update: Update, context: ContextTypes.DEFAULT
 
     if not subjects:
         await query.edit_message_text(
-            f"⚠️ No subjects registered for {semester} yet.\n\nType /start to return to the main menu."
+            f"⚠️ No subjects registered for {semester} yet.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⏪ Back", callback_data=back_cb)]]),
         )
         return
 
@@ -281,6 +314,7 @@ async def delete_subject_callback(update: Update, context: ContextTypes.DEFAULT_
         if not semester:
             await query.edit_message_text("Session expired. Please start again with /delete.")
             return
+        context.user_data["delete_is_pyq"] = True
         back_cb = f"delete_sem_{semester}"
         try:
             with get_db() as db:
@@ -297,10 +331,12 @@ async def delete_subject_callback(update: Update, context: ContextTypes.DEFAULT_
             )
             return
 
-        header_text = f"Manage {semester} PYQ Papers:\n\nClick 🗑️ to delete or ✏️ to rename:"
+        header_text = f"Manage {semester} PYQ Papers:\n\nUse Rename or Delete below:"
         await query.edit_message_text(
             text=header_text,
-            reply_markup=get_resources_download_keyboard(resources, back_callback=back_cb, is_chief=True)
+            reply_markup=get_resources_download_keyboard(
+                resources, back_callback=back_cb, is_chief=True, manage_prefix="delete_manage"
+            )
         )
         return
 
@@ -331,6 +367,8 @@ async def delete_type_callback(update: Update, context: ContextTypes.DEFAULT_TYP
 
     await query.answer()
     resource_type = query.data.replace("delete_type_", "")
+    context.user_data["delete_resource_type"] = resource_type
+    context.user_data["delete_is_pyq"] = False
     semester = context.user_data.get("delete_semester")
     subject_id = context.user_data.get("delete_subject_id")
 
@@ -357,10 +395,103 @@ async def delete_type_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    header_text = f"Manage Resources in {subject_name} {resource_type.capitalize()}:\n\nClick 🗑️ to delete or ✏️ to rename:"
+    header_text = f"Manage Resources in {subject_name} {resource_type.capitalize()}:\n\nUse Rename or Delete below:"
     await query.edit_message_text(
         text=header_text,
-        reply_markup=get_resources_download_keyboard(resources, back_callback=back_cb, is_chief=True)
+        reply_markup=get_resources_download_keyboard(
+            resources, back_callback=back_cb, is_chief=True, manage_prefix="delete_manage"
+        )
+    )
+
+
+async def delete_manage_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle Chief clicking '✏️ Rename a File' or '🗑️ Delete a File' inside /delete flow."""
+    query = update.callback_query
+    if not _is_chief(update.effective_user):
+        await query.answer("⛔ Unauthorized", show_alert=True)
+        return
+
+    await query.answer()
+    action = "rename" if "rename" in query.data else "delete"
+    context.user_data["manage_origin"] = "delete"
+
+    semester = context.user_data.get("delete_semester")
+    is_pyq = context.user_data.get("delete_is_pyq", False)
+    subject_id = context.user_data.get("delete_subject_id")
+    resource_type = context.user_data.get("delete_resource_type")
+
+    if not semester or (not is_pyq and (not subject_id or not resource_type)):
+        await query.edit_message_text("Session expired. Please restart with /delete or /admin.")
+        return
+
+    try:
+        with get_db() as db:
+            if is_pyq:
+                resources = get_approved_semester_pyqs(db, semester)
+            else:
+                resources = get_approved_resources(db, semester, subject_id, resource_type)
+    except Exception as e:
+        logger.error(f"Error querying resources in delete_manage_callback: {e}")
+        await query.edit_message_text("⚠️ Database error occurred.")
+        return
+
+    if not resources:
+        await query.edit_message_text("⚠️ No resources available to manage.")
+        return
+
+    action_icon = "✏️" if action == "rename" else "🗑️"
+    await query.edit_message_text(
+        text=f"{action_icon} Select a file to {action}:",
+        reply_markup=get_resources_manage_keyboard(resources, action=action, back_callback="delete_restore_view"),
+    )
+
+
+async def delete_restore_view_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Restore resource list view in /delete flow when cancelling rename/delete selection."""
+    query = update.callback_query
+    if not _is_chief(update.effective_user):
+        await query.answer("⛔ Unauthorized", show_alert=True)
+        return
+
+    await query.answer()
+    semester = context.user_data.get("delete_semester")
+    is_pyq = context.user_data.get("delete_is_pyq", False)
+    subject_id = context.user_data.get("delete_subject_id")
+    resource_type = context.user_data.get("delete_resource_type")
+
+    if not semester:
+        await query.edit_message_text("Session expired. Please restart with /delete or /admin.")
+        return
+
+    try:
+        with get_db() as db:
+            if is_pyq:
+                back_cb = f"delete_sem_{semester}"
+                resources = get_approved_semester_pyqs(db, semester)
+                header_text = f"Manage {semester} PYQ Papers:\n\nUse Rename or Delete below:"
+            else:
+                back_cb = f"delete_subj_{subject_id}" if subject_id else "delete_main"
+                subject = get_subject_by_id(db, subject_id) if subject_id else None
+                subject_name = subject.name if subject else "Selected Subject"
+                resources = get_approved_resources(db, semester, subject_id, resource_type)
+                header_text = f"Manage Resources in {subject_name} {resource_type.capitalize()}:\n\nUse Rename or Delete below:"
+    except Exception as e:
+        logger.error(f"Error restoring delete view: {e}")
+        await query.edit_message_text("⚠️ Database error occurred.")
+        return
+
+    if not resources:
+        await query.edit_message_text(
+            text="⚠️ No resources available to manage.",
+            reply_markup=get_unavailable_keyboard(back_callback=back_cb),
+        )
+        return
+
+    await query.edit_message_text(
+        text=header_text,
+        reply_markup=get_resources_download_keyboard(
+            resources, back_callback=back_cb, is_chief=True, manage_prefix="delete_manage"
+        ),
     )
 
 
@@ -402,9 +533,10 @@ async def confirm_delete_callback(update: Update, context: ContextTypes.DEFAULT_
         f"Are you sure you want to permanently delete this resource?"
     )
 
+    cancel_cb = "delete_restore_view" if context.user_data.get("manage_origin") == "delete" else "access_restore_view"
     await query.edit_message_text(
         text=confirm_text,
-        reply_markup=get_confirm_delete_keyboard(resource_id, back_callback="main_access")
+        reply_markup=get_confirm_delete_keyboard(resource_id, back_callback=cancel_cb)
     )
 
 
@@ -543,9 +675,8 @@ async def cancel_rename_callback(update: Update, context: ContextTypes.DEFAULT_T
 async def add_branch_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Allow Chief to add a new engineering branch via Telegram."""
     user = update.effective_user
-    if not user or CHIEF_TELEGRAM_ID == 0 or user.id != CHIEF_TELEGRAM_ID:
-        if update.message:
-            await update.message.reply_text("⛔ Unauthorized: Only the Chief can add new branches.")
+    if not _is_chief(user):
+        await _reject_unauthorized(update, "⛔ Unauthorized: Only the Chief can add new branches.")
         return ConversationHandler.END
 
     args = context.args or []
@@ -561,26 +692,27 @@ async def add_branch_command_handler(update: Update, context: ContextTypes.DEFAU
                     return ConversationHandler.END
                 create_branch(db, name=branch_name, semesters=semesters)
             await update.message.reply_text(
-                f"✅ Branch *{branch_name}* added successfully!\n"
-                f"Available semesters: {semesters}\n\n"
+                f"✅ Branch <b>{html.escape(branch_name)}</b> added successfully!\n"
+                f"Available semesters: {html.escape(semesters)}\n\n"
                 f"Students can now select it in the bot menu.",
-                parse_mode="Markdown"
+                parse_mode="HTML"
             )
         except Exception as e:
             logger.error(f"Error adding branch {branch_name}: {e}")
             await update.message.reply_text(f"⚠️ Database error adding branch: {e}")
         return ConversationHandler.END
 
-    # Interactive prompt if no args provided
+    # Interactive prompt if no args provided (supports /addbranch and admin_btn_addbranch)
     cancel_markup = InlineKeyboardMarkup([
         [InlineKeyboardButton("❌ Cancel", callback_data="cancel_add_branch")]
     ])
-    await update.message.reply_text(
-        "🏛️ *Add New Branch (Chief Only)*\n\n"
-        "Please reply with the branch name (e.g. `ECE`, `IT`, `MECH`, `AIDS`):\n\n"
+    await _reply_or_edit(
+        update,
+        "🏛️ <b>Add New Branch (Chief Only)</b>\n\n"
+        "Please reply with the branch name (e.g. <code>ECE</code>, <code>IT</code>, <code>MECH</code>, <code>AIDS</code>):\n\n"
         "Or tap Cancel below to abort.",
         reply_markup=cancel_markup,
-        parse_mode="Markdown"
+        parse_mode="HTML",
     )
     return ENTER_BRANCH_NAME
 
@@ -608,10 +740,10 @@ async def add_branch_name_handler(update: Update, context: ContextTypes.DEFAULT_
                 return ConversationHandler.END
             create_branch(db, name=branch_name, semesters=semesters)
         await update.message.reply_text(
-            f"✅ Branch *{branch_name}* added successfully!\n"
-            f"Available semesters: {semesters}\n\n"
-            f"Students can now select it in the bot menu.\nType /start to return to menu.",
-            parse_mode="Markdown"
+            f"✅ Branch <b>{html.escape(branch_name)}</b> added successfully!\n"
+            f"Available semesters: {html.escape(semesters)}\n\n"
+            f"Students can now select it in the bot menu.\nType /start or /admin to return to menu.",
+            parse_mode="HTML"
         )
     except Exception as e:
         logger.error(f"Error creating branch: {e}")
@@ -632,38 +764,36 @@ async def cancel_add_branch_handler(update: Update, context: ContextTypes.DEFAUL
 async def list_branches_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """List all configured branches."""
     user = update.effective_user
-    if not user or CHIEF_TELEGRAM_ID == 0 or user.id != CHIEF_TELEGRAM_ID:
-        if update.message:
-            await update.message.reply_text("⛔ Unauthorized: Chief only.")
+    if not _is_chief(user):
+        await _reject_unauthorized(update, "⛔ Unauthorized: Chief only.")
         return
 
     try:
         with get_db() as db:
             branches = get_all_branches(db)
         if not branches:
-            await update.message.reply_text("No branches found in database.")
+            await _reply_or_edit(update, "No branches found in database.")
             return
 
-        lines = ["🏛️ *Configured Engineering Branches:*", ""]
+        lines = ["🏛️ <b>Configured Engineering Branches:</b>", ""]
         for idx, b in enumerate(branches, 1):
-            lines.append(f"{idx}. *{b.name}* (Semesters: {b.semesters})")
+            lines.append(f"{idx}. <b>{html.escape(b.name)}</b> (Semesters: {html.escape(b.semesters or '')})")
         lines.append("")
-        lines.append("To add a new branch, use: `/addbranch <name>`")
-        lines.append("To add a semester, use: `/addsem <branch> <sem>`")
-        lines.append("To add a subject, use: `/addsubject <branch> <sem> <subject>`")
-        await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+        lines.append("To add a new branch, use: <code>/addbranch &lt;name&gt;</code>")
+        lines.append("To add a semester, use: <code>/addsem &lt;branch&gt; &lt;sem&gt;</code>")
+        lines.append("To add a subject, use: <code>/addsubject &lt;branch&gt; &lt;sem&gt; &lt;subject&gt;</code>")
+        await _reply_or_edit(update, "\n".join(lines), parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error listing branches: {e}")
-        await update.message.reply_text(f"⚠️ Error retrieving branches: {e}")
+        await _reply_or_edit(update, f"⚠️ Error retrieving branches: {e}")
 
 
-async def admin_panel_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def admin_panel_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Display interactive Chief control panel with action buttons."""
     user = update.effective_user
-    if not user or CHIEF_TELEGRAM_ID == 0 or user.id != CHIEF_TELEGRAM_ID:
-        if update.message:
-            await update.message.reply_text("⛔ Unauthorized: Chief only.")
-        return
+    if not _is_chief(user):
+        await _reject_unauthorized(update, "⛔ Unauthorized: Chief only.")
+        return ConversationHandler.END
 
     keyboard = [
         [
@@ -685,23 +815,19 @@ async def admin_panel_command_handler(update: Update, context: ContextTypes.DEFA
     ]
 
     text = (
-        "🛠️ *Chief Control Center*\n\n"
+        "🛠️ <b>Chief Control Center</b>\n\n"
         "Manage branches, semesters, subjects, and resources directly without touching code:"
     )
-    if update.message:
-        await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
-    elif update.callback_query:
-        await update.callback_query.answer()
-        await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    await _reply_or_edit(update, text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
+    return ConversationHandler.END
 
 
 # --- Add Semester Handlers ---
 async def add_sem_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Add a semester to a branch (e.g. /addsem CSE 3-2 or interactive)."""
     user = update.effective_user
-    if not user or CHIEF_TELEGRAM_ID == 0 or user.id != CHIEF_TELEGRAM_ID:
-        if update.message:
-            await update.message.reply_text("⛔ Unauthorized: Chief only.")
+    if not _is_chief(user):
+        await _reject_unauthorized(update, "⛔ Unauthorized: Chief only.")
         return ConversationHandler.END
 
     args = context.args or []
@@ -715,9 +841,9 @@ async def add_sem_command_handler(update: Update, context: ContextTypes.DEFAULT_
                     await update.message.reply_text(f"⚠️ Branch '{branch_name}' not found. Add it first with /addbranch {branch_name}")
                     return ConversationHandler.END
             await update.message.reply_text(
-                f"✅ Semester *{sem_code}* added to branch *{branch_name}*!\n\n"
-                f"Active semesters: {b.semesters}\nStudents can now select it.",
-                parse_mode="Markdown"
+                f"✅ Semester <b>{html.escape(sem_code)}</b> added to branch <b>{html.escape(branch_name)}</b>!\n\n"
+                f"Active semesters: {html.escape(b.semesters or '')}\nStudents can now select it.",
+                parse_mode="HTML"
             )
         except Exception as e:
             logger.error(f"Error adding semester: {e}")
@@ -728,15 +854,11 @@ async def add_sem_command_handler(update: Update, context: ContextTypes.DEFAULT_
     try:
         with get_db() as db:
             branches = get_all_branches(db)
-    except Exception as e:
+    except Exception:
         branches = []
 
     if not branches:
-        msg = "⚠️ No branches found. Please add a branch first with /addbranch"
-        if update.message:
-            await update.message.reply_text(msg)
-        elif update.callback_query:
-            await update.callback_query.edit_message_text(msg)
+        await _reply_or_edit(update, "⚠️ No branches found. Please add a branch first with /addbranch")
         return ConversationHandler.END
 
     keyboard = []
@@ -750,18 +872,17 @@ async def add_sem_command_handler(update: Update, context: ContextTypes.DEFAULT_
         keyboard.append(row)
     keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_add_sem")])
 
-    text = "🎓 *Add Semester (Chief Only)*\n\nSelect which branch to add a semester to:"
-    if update.message:
-        await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
-    elif update.callback_query:
-        await update.callback_query.answer()
-        await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    text = "🎓 <b>Add Semester (Chief Only)</b>\n\nSelect which branch to add a semester to:"
+    await _reply_or_edit(update, text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
     return SELECT_BRANCH_FOR_SEM
 
 
 async def add_sem_branch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Handle branch selection in add semester flow."""
     query = update.callback_query
+    if not _is_chief(update.effective_user):
+        await query.answer("⛔ Unauthorized: Chief only.", show_alert=True)
+        return ConversationHandler.END
     await query.answer()
 
     branch_name = query.data.replace("addsem_br_", "").strip()
@@ -771,10 +892,10 @@ async def add_sem_branch_callback(update: Update, context: ContextTypes.DEFAULT_
         [InlineKeyboardButton("❌ Cancel", callback_data="cancel_add_sem")]
     ])
     await query.edit_message_text(
-        f"🎓 Branch: *{branch_name}*\n\n"
-        f"Please reply with the semester code to add (e.g. `1-1`, `1-2`, `2-1`, `2-2`, `3-1`, `3-2`, `4-1`, `4-2`):",
+        f"🎓 Branch: <b>{html.escape(branch_name)}</b>\n\n"
+        f"Please reply with the semester code to add (e.g. <code>1-1</code>, <code>1-2</code>, <code>2-1</code>, <code>2-2</code>, <code>3-1</code>, <code>3-2</code>, <code>4-1</code>, <code>4-2</code>):",
         reply_markup=cancel_markup,
-        parse_mode="Markdown"
+        parse_mode="HTML"
     )
     return ENTER_SEM_NAME
 
@@ -782,7 +903,7 @@ async def add_sem_branch_callback(update: Update, context: ContextTypes.DEFAULT_
 async def add_sem_name_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Handle text input for new semester code."""
     user = update.effective_user
-    if not user or CHIEF_TELEGRAM_ID == 0 or user.id != CHIEF_TELEGRAM_ID:
+    if not _is_chief(user):
         return ConversationHandler.END
 
     sem_code = update.message.text.strip()
@@ -799,10 +920,10 @@ async def add_sem_name_handler(update: Update, context: ContextTypes.DEFAULT_TYP
                 return ConversationHandler.END
         context.user_data.pop("addsem_branch", None)
         await update.message.reply_text(
-            f"✅ Semester *{sem_code}* added to *{branch_name}*!\n\n"
-            f"Active semesters: {b.semesters}\n"
+            f"✅ Semester <b>{html.escape(sem_code)}</b> added to <b>{html.escape(branch_name)}</b>!\n\n"
+            f"Active semesters: {html.escape(b.semesters or '')}\n"
             f"Type /start or /admin to continue.",
-            parse_mode="Markdown"
+            parse_mode="HTML"
         )
     except Exception as e:
         logger.error(f"Error adding semester: {e}")
@@ -825,9 +946,8 @@ async def cancel_add_sem_handler(update: Update, context: ContextTypes.DEFAULT_T
 async def add_subj_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Add a subject dynamically to a branch & semester without touching code."""
     user = update.effective_user
-    if not user or CHIEF_TELEGRAM_ID == 0 or user.id != CHIEF_TELEGRAM_ID:
-        if update.message:
-            await update.message.reply_text("⛔ Unauthorized: Chief only.")
+    if not _is_chief(user):
+        await _reject_unauthorized(update, "⛔ Unauthorized: Chief only.")
         return ConversationHandler.END
 
     args = context.args or []
@@ -839,12 +959,17 @@ async def add_subj_command_handler(update: Update, context: ContextTypes.DEFAULT
         full_sem = f"{branch_name} {sem_code}"
         try:
             with get_db() as db:
-                add_semester_to_branch(db, branch_name, sem_code)
+                b = add_semester_to_branch(db, branch_name, sem_code)
+                if not b:
+                    await update.message.reply_text(
+                        f"⚠️ Branch '{branch_name}' not found. Add it first with /addbranch {branch_name}"
+                    )
+                    return ConversationHandler.END
                 s = create_subject(db, name=subject_name, semester=full_sem)
             await update.message.reply_text(
-                f"✅ Subject *{s.name}* added successfully to *{full_sem}*!\n\n"
+                f"✅ Subject <b>{html.escape(s.name)}</b> added successfully to <b>{html.escape(full_sem)}</b>!\n\n"
                 f"Students can now immediately upload and access notes for this subject.",
-                parse_mode="Markdown"
+                parse_mode="HTML"
             )
         except Exception as e:
             logger.error(f"Error adding subject: {e}")
@@ -855,15 +980,11 @@ async def add_subj_command_handler(update: Update, context: ContextTypes.DEFAULT
     try:
         with get_db() as db:
             branches = get_all_branches(db)
-    except Exception as e:
+    except Exception:
         branches = []
 
     if not branches:
-        msg = "⚠️ No branches configured yet. Add one with /addbranch"
-        if update.message:
-            await update.message.reply_text(msg)
-        elif update.callback_query:
-            await update.callback_query.edit_message_text(msg)
+        await _reply_or_edit(update, "⚠️ No branches configured yet. Add one with /addbranch")
         return ConversationHandler.END
 
     keyboard = []
@@ -877,18 +998,17 @@ async def add_subj_command_handler(update: Update, context: ContextTypes.DEFAULT
         keyboard.append(row)
     keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_add_subj")])
 
-    text = "📖 *Add Subject (Chief Only)*\n\nStep 1: Select Branch:"
-    if update.message:
-        await update.message.reply_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
-    elif update.callback_query:
-        await update.callback_query.answer()
-        await update.callback_query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
+    text = "📖 <b>Add Subject (Chief Only)</b>\n\nStep 1: Select Branch:"
+    await _reply_or_edit(update, text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="HTML")
     return SELECT_BRANCH_FOR_SUBJ
 
 
 async def add_subj_branch_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Handle branch selection in add subject flow - show semesters."""
     query = update.callback_query
+    if not _is_chief(update.effective_user):
+        await query.answer("⛔ Unauthorized: Chief only.", show_alert=True)
+        return ConversationHandler.END
     await query.answer()
 
     branch_name = query.data.replace("addsub_br_", "").strip()
@@ -915,9 +1035,9 @@ async def add_subj_branch_callback(update: Update, context: ContextTypes.DEFAULT
     keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel_add_subj")])
 
     await query.edit_message_text(
-        f"📖 *Add Subject — {branch_name}*\n\nStep 2: Select Semester:",
+        f"📖 <b>Add Subject — {html.escape(branch_name)}</b>\n\nStep 2: Select Semester:",
         reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode="Markdown"
+        parse_mode="HTML"
     )
     return SELECT_SEM_FOR_SUBJ
 
@@ -925,6 +1045,9 @@ async def add_subj_branch_callback(update: Update, context: ContextTypes.DEFAULT
 async def add_subj_sem_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Handle semester selection in add subject flow - prompt for subject name."""
     query = update.callback_query
+    if not _is_chief(update.effective_user):
+        await query.answer("⛔ Unauthorized: Chief only.", show_alert=True)
+        return ConversationHandler.END
     await query.answer()
 
     sem_code = query.data.replace("addsub_sem_", "").strip()
@@ -936,10 +1059,10 @@ async def add_subj_sem_callback(update: Update, context: ContextTypes.DEFAULT_TY
         [InlineKeyboardButton("❌ Cancel", callback_data="cancel_add_subj")]
     ])
     await query.edit_message_text(
-        f"📖 *Add Subject to {full_sem}*\n\n"
-        f"Step 3: Please reply with the Subject Name (e.g. `Machine Learning`, `AI`, `Signals & Systems`):",
+        f"📖 <b>Add Subject to {html.escape(full_sem)}</b>\n\n"
+        f"Step 3: Please reply with the Subject Name (e.g. <code>Machine Learning</code>, <code>AI</code>, <code>Signals &amp; Systems</code>):",
         reply_markup=cancel_markup,
-        parse_mode="Markdown"
+        parse_mode="HTML"
     )
     return ENTER_SUBJ_NAME
 
@@ -947,10 +1070,14 @@ async def add_subj_sem_callback(update: Update, context: ContextTypes.DEFAULT_TY
 async def add_subj_name_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Handle text input for subject name and save to DB."""
     user = update.effective_user
-    if not user or CHIEF_TELEGRAM_ID == 0 or user.id != CHIEF_TELEGRAM_ID:
+    if not _is_chief(user):
         return ConversationHandler.END
 
     subj_name = update.message.text.strip()
+    if not subj_name:
+        await update.message.reply_text("Subject name cannot be empty. Please enter a valid name:")
+        return ENTER_SUBJ_NAME
+
     full_sem = context.user_data.get("addsub_semester")
     if not full_sem:
         await update.message.reply_text("Session expired. Please restart with /addsubject")
@@ -962,10 +1089,10 @@ async def add_subj_name_handler(update: Update, context: ContextTypes.DEFAULT_TY
         context.user_data.pop("addsub_branch", None)
         context.user_data.pop("addsub_semester", None)
         await update.message.reply_text(
-            f"✅ Subject *{s.name}* created successfully for *{full_sem}*!\n\n"
+            f"✅ Subject <b>{html.escape(s.name)}</b> created successfully for <b>{html.escape(full_sem)}</b>!\n\n"
             f"It is now immediately available in the bot for notes upload and access.\n"
             f"Type /start or /admin to return.",
-            parse_mode="Markdown"
+            parse_mode="HTML"
         )
     except Exception as e:
         logger.error(f"Error creating subject: {e}")
@@ -988,10 +1115,15 @@ async def cancel_add_subj_handler(update: Update, context: ContextTypes.DEFAULT_
 async def list_subjects_command_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """List all registered subjects grouped by semester."""
     user = update.effective_user
-    if not user or CHIEF_TELEGRAM_ID == 0 or user.id != CHIEF_TELEGRAM_ID:
-        if update.message:
-            await update.message.reply_text("⛔ Unauthorized: Chief only.")
+    if not _is_chief(user):
+        await _reject_unauthorized(update, "⛔ Unauthorized: Chief only.")
         return
+
+    admin_back_markup = (
+        InlineKeyboardMarkup([[InlineKeyboardButton("⏪ Admin Panel", callback_data="admin_panel")]])
+        if update.callback_query
+        else None
+    )
 
     try:
         with get_db() as db:
@@ -1002,24 +1134,21 @@ async def list_subjects_command_handler(update: Update, context: ContextTypes.DE
             from collections import defaultdict
             grouped = defaultdict(list)
             for s in subjects:
-                grouped[s.semester].append(s.name)
+                grouped[s.semester].append(html.escape(s.name))
 
-            lines = ["📚 *Registered Subjects in StudyFind:*", ""]
+            lines = ["📚 <b>Registered Subjects in StudyFind:</b>", ""]
             for sem, subj_list in grouped.items():
-                lines.append(f"🎓 *{sem}* ({len(subj_list)} subjects):")
+                lines.append(f"🎓 <b>{html.escape(sem)}</b> ({len(subj_list)} subjects):")
                 lines.append("  • " + ", ".join(subj_list))
                 lines.append("")
-            lines.append("To add a new subject, use: `/addsubject`")
+            lines.append("To add a new subject, use: <code>/addsubject</code>")
             text = "\n".join(lines).strip()
+            if len(text) > 4000:
+                text = text[:3960] + "\n\n...(list truncated)"
 
-        if update.message:
-            await update.message.reply_text(text, parse_mode="Markdown")
-        elif update.callback_query:
-            await update.callback_query.answer()
-            await update.callback_query.edit_message_text(text, parse_mode="Markdown")
+        await _reply_or_edit(update, text, reply_markup=admin_back_markup, parse_mode="HTML")
     except Exception as e:
         logger.error(f"Error listing subjects: {e}")
-        if update.message:
-            await update.message.reply_text(f"⚠️ Error: {e}")
+        await _reply_or_edit(update, f"⚠️ Error: {e}", reply_markup=admin_back_markup)
 
 

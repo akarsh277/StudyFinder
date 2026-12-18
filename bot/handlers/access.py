@@ -260,6 +260,7 @@ async def access_manage_callback(update: Update, context: ContextTypes.DEFAULT_T
 
     await query.answer()
     action = "rename" if "rename" in query.data else "delete"
+    context.user_data["manage_origin"] = "access"
 
     semester = context.user_data.get("access_semester")
     is_pyq = context.user_data.get("access_is_pyq", False)

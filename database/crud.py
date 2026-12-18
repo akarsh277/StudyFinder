@@ -504,7 +504,7 @@ def get_analytics_data(db: Session) -> Dict[str, Any]:
         .order_by(func.count(UserEvent.id).desc())
         .first()
     )
-    if peak_row:
+    if peak_row and peak_row.p_date is not None:
         p_dt = peak_row.p_date
         if isinstance(p_dt, str):
             p_dt = datetime.strptime(p_dt, "%Y-%m-%d").date()
